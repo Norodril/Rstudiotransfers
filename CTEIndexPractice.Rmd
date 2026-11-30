@@ -1,0 +1,152 @@
+---
+title: "CTESQLPractice"
+author: "Lir Doron"
+date: "2026-11-30"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(DBI)
+library(RSQLite)
+
+# Create database
+con <- dbConnect(SQLite(), ":memory:")
+
+orders <- data.frame(
+  order_id = 1:25,
+
+  customer_id = rep(1:5, each = 5),
+
+  order_date = as.character(as.Date("2024-01-01") +
+                               c(0, 3, 7, 12, 18,
+                                 1, 5, 9, 14, 20,
+                                 2, 6, 11, 16, 22,
+                                 3, 8, 13, 19, 25,
+                                 4, 10, 15, 21, 28)),
+
+  amount = c(
+    45, 60, 35, 80, 95,
+    30, 55, 70, 40, 100,
+    65, 45, 90, 55, 75,
+    25, 85, 60, 110, 50,
+    40, 70, 95, 35, 120
+  )
+)
+
+# Put data into SQLite
+dbWriteTable(con, "orders", orders)
+
+# Display the data
+dbGetQuery(con, "SELECT * FROM orders")
+
+dbGetQuery(con, "
+SELECT *
+FROM orders
+LIMIT 10;
+")
+```
+
+
+Finding each customer's latest order
+
+```{sql}
+FIRST_VALUE(order_id) OVER ( --returns the first order ID in the ordered group
+  PARTITION BY customer_id --separating data by customer
+  ORDER BY order_date DESC  --ordering by dates from newest to oldest
+) AS latest_order_id
+
+#Doing the same thing for the latest date
+
+FIRST_VALUE(order_date) OVER (
+PARTITION BY customer_id
+ORDER BY order_date DESC 
+) AS latest_order_date
+
+#Finding the sequential order number
+ROW_NUMBER() OVER( --assigns a number to each row 
+PARTITION BY customer_id --starts numbering over for each customer 
+ORDER BY order_date ASC --numbers from oldest to newest
+) AS order_seq
+
+#Finding the total number of orders per customer
+COUNT(*) OVER(
+PARTITION BY customer_id
+) AS total_customer_orders
+```
+
+Indexes: 
+Measuring time before index is created
+```{r}
+time_before <- system.time({ #measures how long the query took to execute 
+  dbGetQuery(con, "
+             SELECT * 
+             FROM orders
+             WHERE customer_id = 101;
+             ")
+})
+
+time_before
+```
+
+Creating an index
+```{sql}
+CREATE INDEX idx_orders_customer_id
+ON orders(customer_id); --specifies the column we want indexed
+
+--Now using explain query plan
+EXPLAIN QUERY PLAN 
+SELECT * FROM orders
+WHERE customer_id = 101; 
+```
+
+Measuring time after index is created
+```{r}
+time_after <- system.time({
+  dbGetQuery(con, "
+             SELECT * 
+             FROM orders
+             WHERE customer_id = 101;
+             ")
+})
+
+time_after
+```
+
+LEAD() 
+For each order, displaying the amount of the customer's next order and the number of days until that next order
+
+```{sql}
+LEAD(amount) OVER( --looks at the next row's amount ; LEAD() does not replace the original amount column, but it creates an additional column called 'next_order_amount'
+PARTITION BY customer_id
+ORDER BY order_date
+) AS next_order_amount
+```
+
+Finding the next order date
+```{sql}
+LEAD(order_date) OVER (
+PARTITION BY customer_id 
+ORDER BY order_date
+) AS next_order_date 
+
+--Calculating the number of days between orders
+--julianday(next_order_date) - julianday(order_dates) -- julianday converts dates into numerical values representing days
+
+CAST(
+julianday(next_order_date) - julianday(order_date) AS INTEGER
+) AS days_until_next_order
+```
+
+
+
+
+
+
+
+
+
+
