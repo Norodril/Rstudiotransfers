@@ -1,0 +1,856 @@
+---
+title: "Chasing Two Hours- ARIMA Forecasting of Bostom Marathon Men's Winning Times, 1897-2019"
+author: "Lir Doron"
+date: "2026-11-08"
+output: pdf_document 
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Abstract
+
+This project analyzes annual winning times of the Boston Marathon Men's
+open division from 1897 to 2019 (123 observations) to describe how times
+have changed and to forecast future winning times. The series was split
+into a training set (1897-1994) and a test set (1995-2019). The training
+series shows a downward trend and non-constant variance; a log
+transformation did not stabilize the variance, so first-order
+differencing (d = 1) was used, and ADF and KPSS tests supported
+stationarity afterward.
+
+ACF/PACF analysis suggested ARIMA(2, 1, 0), which was compared with
+ARIMA(1, 1, 0) and ARIMA(1, 1, 1). ARIMA(2, 1, 0) had the lowest AICc
+(622.30) and passed residual diagnostics (Ljung-Box p = 0.39). On the
+test set it achieved an RMSE of 3.01 minutes and a MAPE of 1.76%, and it
+outperformed a naive forecast (Theil's U = 0.78). The model captures the
+general level of recent winning times well, though its forecasts are
+essentially flat and do not track individual year-to-year fluctuations,
+and uncertainty grows with the forecast horizon.
+
+Dataset Chosen: 'boston_marathon.csv' - Boston Marathon Winning Times
+Source: Rdatasets / original Boston Marathon historical records
+Observations Selected: 123 Time Period: 1897-2019 Frequency: Annual
+
+Research Question: How have winning times in the Boston Marathon men's
+open division changed from 1897 to 2019, and can historical performance
+patterns be used to forecast future winning times?
+
+# Data Source and Software
+
+Data: Boston Marathon winning times
+
+('bostom_marathon.csv'), from Rdatasets / Boston Atheltic Association
+historical records. Only the "Men's open division" event was used.
+
+Software: R, with the 'tseries' and 'forecast' packages
+
+Importing and Examining the Dataset:
+
+```{r}
+marathon <- read.csv("boston_marathon.csv")
+
+head(marathon) #viewing the first observations
+
+str(marathon) #examining structure
+
+summary(marathon) #viewing summary statistics
+
+dim(marathon) #checking the dimensions
+```
+
+The dataset contains 265 marathon observations, but for multiple types
+of marathon events, so before analyzing winnings over time, I will
+filter for the 'Men's open division' event.
+
+Selection Men's Open Division
+
+```{r}
+mens_open <- subset(marathon, Event == "Men's open division")
+
+head(mens_open) #viewing selected data
+
+nrow(mens_open) #checking the number of observations
+
+range(mens_open$Year) #checking the years - should get 123 observations for 1897-2019
+```
+
+Saving Selected dataset and recording source
+
+```{r}
+#saving mens_open into a CSV file- 'boston_marathon_means_open.csv'
+write.csv(mens_open, "boston_marathon_mens_open.csv",
+          row.names = FALSE)
+
+#Recording the source
+source <- "Rdatasets / Original Boston Marathon historical records"
+
+```
+
+Checking for Missing Values
+
+```{r}
+#checking for missing values in each column
+colSums(is.na(mens_open))
+
+#Checking total missing values
+sum(is.na(mens_open))
+```
+
+0 missing values for the men's open division
+
+Converting Winning Times into Numerical Values (since they are currently
+recorded as strings) in order to analyze them as a time series
+
+```{r}
+#Splitting hours, minutes, and seconds (by : since they are currently recorded as hr:min:sec)
+time_parts <- strsplit(mens_open$Time, ":")
+
+#Converting winning times into total minutes
+mens_open$TimeMin <- sapply(time_parts, function(x) {
+  as.numeric(x[1]) * 60 + #hours
+    as.numeric(x[2]) + #minutes
+    as.numeric(x[3]) / 60 #seconds 
+})
+
+#Viewing the converted times
+head(mens_open[, c("Year", "Time", "TimeMin")])
+
+#Summary Stats
+summary(mens_open$TimeMin)
+```
+
+Checking for Outliers/Unusual Observations - Using a boxplot and IQR
+method
+
+```{r}
+#boxplot
+#individual points outside the whiskers could signify potential outliers
+boxplot(mens_open$TimeMin,
+        main = "Boston Marathon Winning Times",
+        ylab = "Winning Time (Minutes)")
+
+#Calculation the IQR 
+Q1 <- quantile(mens_open$TimeMin, 0.25)
+Q3 <- quantile(mens_open$TimeMin, 0.75)
+
+IQR_value <- IQR(mens_open$TimeMin)
+
+#Outlier Bounderies
+#Using interquartile range to establish boundaries to identify potential outliers
+lower_bound <- Q1 - 1.5 * IQR_value
+upper_bound <- Q3 + 1.5 * IQR_value
+
+#Identifying potential outliers
+outliers <- mens_open[
+  mens_open$TimeMin < lower_bound |
+  mens_open$TimeMin > upper_bound, ]
+
+outliers[, c("Year", "Champion", "Time", "TimeMin")]
+```
+
+The boxplot and IQR method identified no potential outliers in the men's
+open division. This means all observations fall within the calculated
+lower and upper bounds, and no observations need to be removed.
+
+Converting Data into a Time Series Object - One winning time per year =
+annual time series with frequency 1
+
+```{r}
+#creating the time series object
+marathon_ts <- ts(mens_open$TimeMin,
+                  start = 1897,
+                  frequency = 1)
+
+#Display the time series
+marathon_ts
+
+#Plotting the time series
+plot(marathon_ts, 
+     main = "Boston Marathon Men's Winning Times (1897-2019)",
+     xlab = "Year",
+     ylab = "Winning Time (Minutes)"
+)
+```
+
+Here, it is evident that the Boston Marathon men's winning times show a
+downward trend, dropping from around 150-175 minutes in the early 1900s
+to around 125-135 minutes in the more recent decades. Early years are
+highly volatile, while times after about 1980 show less volatility.
+Overall, the series appears non-stationary, with both a declining mean
+and shrinking variance over time.
+
+Dividing the Time Series into Training and Testing Sets
+
+```{r}
+#training set
+train <- window(marathon_ts,
+                start = 1897,
+                end = 1994) #this is roughly 80% of the data
+
+#testing set 
+test <- window(marathon_ts,
+               start = 1995,
+               end = 2019) #this is roughly 20% of the data
+
+#checking training and testing sets
+length(train)
+length(test)
+
+#displaying sets
+train
+test
+```
+
+Plotting the Training Series
+
+```{r}
+plot(train, type = "o", #type o displays both points and connecting lines
+     main = "Boston Marathon Men's Winning Times: Training Series (1897-1994)",
+     xlab = "Year",
+     ylab = "Winning Time (Minutes)",
+     col = "blue")
+
+#Adding horizontal reference line at the mean value
+abline(h = mean(train), col = "red", lty = 2)
+
+
+```
+
+Interpretation: The graph shows a general downward trend in winning
+times from 1897 to 1994. In the early years (1897-1910), winning times
+were generally much higher, often around 150-175 minutes, then from
+1910-1950, times fluctuate around 145-155 minutes, and after
+approximately 1960, winning times generally decrease. Towards the end of
+the time series, we can see winning times are mostly around 127-135
+minutes. This indicates that runners have generally become faster over
+the historical period. Additionally, there is no observable seasonal
+pattern in the series. Since the dataset contains only one observation
+per year, monthly or quarterly seasonal patterns cannot be identified.
+Nonetheless, the series contains several noticeable fluctuations.
+Winning times vary considerably during the early years, with
+particularly high observations around 1897, 1899, 1911, and 1930. There
+is also a noticeable decrease in winning times during the early 1950s.
+Additional fluctuations occur throughout the 1960s and 1970s. These
+observations may reflect unusual race conditions or other historical
+circumstances such as changes in the course or the aftermath of world
+wars affecting race organization and the endurance of the pool of
+competing athletes.
+
+From this, the original time series does not appear stationary (mean is
+not constant, series has different levels across different historical
+periods, and variability also appears to change somewhat over time)
+
+Making the Time Series Stationary
+
+Logarithmic Transformation? Looking at whether the fluctuations in the
+data become more consistent after the transformation
+
+```{r}
+#Applying logarithmic transformation
+log_train <- log(train) 
+
+#plot the original and log-transformed series
+par(mfrow = c(2, 1),
+    mar = c(3, 4, 2, 1)) #layout
+
+plot(train, 
+     main = "Original Training Series",
+     xlab = "Year",
+     ylab = "Winning Time (Minutes)")
+
+plot(log_train,
+     main = "Log-Transformed Training Series",
+     xlab = "Year",
+     ylab = "Log Winning Time")
+
+par(mfrow = c(1, 1),
+    mar = c(5, 4, 4, 2) + 0.1)
+```
+
+From this, we can see that the log transformation does not appear to
+change the overall pattern; early years appear to still have larger
+fluctuations than the later years in both plots. The log transformation
+does not visibly make the variability more constant.
+
+Next, since the original series has a downward trend, I will try
+first-order differencing to remove it
+
+Applying First-Order Regular Differencing:
+
+```{r}
+diff_train <- diff(train, differences = 1)
+
+#plotting the differenced series
+plot(diff_train,
+     type = "o",
+     main = "First-Order Differenced Boston Marathon Winning Times",
+     xlab = "Year",
+     ylab = "Change in Winning Time (Minutes)")
+
+#adding a horizontal reference line at 0 
+abline(h = 0, col = "red", lty = 2)
+
+#Adding a horizontal line at the mean
+abline(h = mean(diff_train), col = "darkgreen", lty = 2)
+```
+
+After applying first-order regular differencing, the downward trend that
+was observable in the original training series appears to have been
+removed. The differenced observations fluctuate around a relatively
+constant mean of approximately zero rather than displaying an upward or
+downward trend. Nonetheless, the graph shows that the magnitude of the
+fluctuations varies somewhat over time. In particular, the early
+observations have larger fluctuations compared to many of the later
+observations. This suggests that the variance may not be completely
+constant. Overall, first-order differencing appears to have improved the
+stationarity of the series by removing the general downward trend.
+However, additional statistical tests are needed in order to determine
+whether the differenced series can be considered stationary.
+
+Running ADF and KPSS tests:
+
+```{r}
+library(tseries) #loads the tseries package
+
+#ADF test
+adf.test(diff_train)
+
+#KPSS test
+kpss.test(diff_train)
+```
+
+The following outputs both support the conclusion that the first-order
+differenced series is stationary. For the ADF test, the p value was
+\<0.01 which is less than 0.05, so we reject the null hypothesis in
+favor of the alternative hypothesis: There is statistical evidence that
+the differenced series is stationary. - The warning that the p value is
+smaller than the printed value means the actual p value is even smaller
+than 0.01
+
+The KPSS test has the opposite hypothesis, and our p series is 0.10 \>
+0.05, meaning we fail to reject the null hypothesis and there is not
+sufficient evidence against stationarity. - The warning that the p value
+is greater than the printed value means the actual p value is even
+greater than 0.10
+
+Therefore, first-order differencing is sufficient, and the differencing
+order selected for the series is d = 1. No additional regular
+differencing or seasonal differencing is necessary.
+
+Plotting ACF and PACF (of stationary training series):
+
+```{r}
+par(mfrow = c(1, 2))
+
+acf(diff_train,
+    main = "ACF of Differenced Boston Marathon Winning Times")
+
+pacf(diff_train, 
+     main = "PACF of Differenced Boston Marathon Winning Times")
+```
+
+After examining the ACF and PACF plots of the first-differenced training
+series, possible AR and MA orders emerged. The ACF showed significant
+spikes at the early lags but did not have a clear cutoff, while the PACF
+showed significant spikes at the first two lags, with most spikes
+following that falling within the approximate 95% confidence bounds.
+This pattern suggests a possible AR(2) component. Therefore, I will
+select ARIMA(2, 1, 0) as the primary candidate and consider ARIMA(1, 1,
+0) and ARIMA(1, 1, 1) as alternative models for comparison. -ARIMA(1, 1,
+0) tests whether one AR lag will be sufficient, while ARIMA(1, 1, 1)
+tests whether including both AR and MA components improves the model.
+
+Fitting the First Candidate: ARIMA(2, 1, 0): here, p = 2, d = 1, q = 0
+
+```{r}
+library(forecast) #Loading forecast package
+
+#first candidate ARIMA(2, 1, 0)
+model1 <- Arima(train, order = c(2, 1, 0))
+
+summary(model1) #Display model results
+```
+
+Fitting Additonal Candidate Models (ARIMA(1, 1, 0) and ARIMA(1, 1, 1)):
+
+```{r}
+#ARIMA(1, 1,0)
+model2 <- Arima(train, order = c(1, 1, 0))
+
+#ARIMA(1, 1, 1)
+model3 <- Arima(train, order = c(1, 1, 1))
+
+summary(model2)
+summary(model3)
+
+#Checking AR stationarity and MA invertibility
+#The roots of the AR and MA polynomials must lie outside the unit circle 
+check_arima_roots <- function(model, model_name) {
+  model_coefs <- coef(model)
+  
+  #extracting AR coefficients
+  ar_names <- grep("^ar[0-9]+$", names(model_coefs), value = TRUE)
+  ar_names <- ar_names[order(as.integer(sub("ar", "", ar_names)))]
+  ar_coefs <- unname(model_coefs[ar_names])
+  
+  #Extracting MA coefficients
+  ma_names <- grep("^ma[0-9]+$", names(model_coefs), value = TRUE)
+  ma_names <- ma_names[order(as.integer(sub("ma", "", ma_names)))]
+  ma_coefs <- unname(model_coefs[ma_names])
+  
+  cat("\n", model_name, "\n")
+  
+  #Checking AR stationarity
+  if (length(ar_coefs) > 0) {
+    ar_roots <- polyroot(c(1, -ar_coefs))
+    cat("AR polynomial roots:\n")
+    print(ar_roots)
+    cat("All AR roots outside unit circle:",
+        all(Mod(ar_roots) > 1), "\n")
+  }
+  
+  #Check MA invertibility
+  if(length(ma_coefs) > 0) {
+    ma_roots <- polyroot(c(1, ma_coefs))
+    cat("MA polynomial roots:\n")
+    print(ma_roots)
+    cat("All MA roots outside unit circle:",
+        all(Mod(ma_roots) > 1), "\n")
+  } else {
+    cat("No MA component; invertibility check is not applicable. \n") #ARIMA(2, 1, 0) has no MA component, so invertibility check is not applicable to the selected model 
+  }
+}
+
+check_arima_roots(model1, "ARIMA(2, 1, 0)")
+check_arima_roots(model2, "ARIMA(1, 1, 0)")
+check_arima_roots(model3, "ARIMA(1, 1, 1)")
+```
+
+Based on the ACF and PACF analysis, ARIMA(2, 1, 0) was selected as the
+first candidate model, and ARIMA(1, 1, 0) and ARIMA(1, 1, 1) were also
+fitted for comparison. The ARIMA(2, 1, 0) model produces estimated
+coefficients of -0.5233 for AR(1) and -0.4676 for AR(2). Both of these
+coefficients are large relative to their standard errors, suggesting
+statistically significant autoregressive effects (both previous periods
+contain useful information for predicting the current change in the
+series).
+
+The ARIMA(1, 1, 0) model produced an AR(1) estimate of -0.3658 compared
+to its standard error of 0.0958, while the ARIMA(1, 1,1) model produced
+an AR(1) estimate of 0.0302 and an MA(1) estimate of -0.6550 (vs
+standard error of 0.1417 and 0.984). In the ARIMA(1, 1, 1) model, the
+AR(1) coefficient was relatively small to its standard error, which
+suggests that it may not contribute significantly to the model.
+
+Comparing the AICc values, ARIMA(2, 1, 0) had the lowest value (622.30)
+followed by ARIMA(1, 1, 1) with 628.14 and then ARIMA(1, 1, 0) with
+643.29. Therefore, ARIMA(2, 1, 0) should be preferred based on AICc,
+suggesting that including two autoregressive terms provides a better
+balance between model fit and complexity in this case.
+
+Additionally, the results show that all candidate ARIMA models satisfy
+the AR stationary condition, since all AR polynomial roots have
+magnitude greater than one. Additionally the ARIMA(1, 1, 1) model
+satisfies the MA invertibility condition, with its MA roots also lying
+outside the unit circle. The inveribility check is not applicable to
+ARIMA(2, 1, 0) and ARIMA(1, 1, 0) since they do not contain an MA
+component. Therefore, all three models satisfy their applicable
+mathematical conditions.
+
+Residual diagnostics for ARIMA(2, 1, 0):
+
+```{r}
+checkresiduals(model1)
+```
+
+The residual diagnostics suggests that ARIMA(2, 1, 0) is a good fit for
+the data. The residuals fluctuate randomly around zero with no obvious
+remaining trend, and all the residual ACF spikes fall within the
+confidence bounds, suggesting that there exists no significant remaining
+autocorrelation. The histogram also shows that the residuals are
+approximately normally distributed. Additionally, the Ljung-Box test
+produced a p-value of 0.3887, which is greater than 0.05, so we fail to
+reject the null hypothesis of no residual autocorrelation. Overall, the
+results here suggest that the model ARIMA(2, 1, 0) has captured the
+important patterns in the data and is a reasonable candidate for
+forecasting.
+
+```{r}
+#Displaying final model coefficients
+coef(model1)
+
+#Displaying estimated error variance
+print(model1$sigma2)
+
+#Verifying the AR(2) stationarity inequalities
+phi1 <- unname(coef(model1)["ar1"])
+phi2 <- unname(coef(model1)["ar2"])
+
+#Checking the three AR(2) stationarity conditions
+ar2_conditions <- c(
+  abs(phi2) < 1, 
+  phi1 + phi2 < 1,
+  phi2 - phi1 < 1
+)
+
+names(ar2_conditions) <- c(
+  "|phi2| < 1",
+  "phi1 + phi2 < 1",
+  "phi2 - phi1 < 1"
+)
+
+print(ar2_conditions)
+
+cat("All AR(2) stationarity conditions satisfied:",
+    all(ar2_conditions), "\n")
+```
+
+The estimated AR(2) coefficients are phi1 = -0.5233 and phi2 = -0.4676
+with an estimated error variance of 34.03795. All three AR(2)
+stationarity inequalities are satisfied, as each condition returns TRUE.
+Therefore, the results confirm that the selected ARIMA(2, 1, 0) model
+satisfies the required stationary conditions for its AR(2) component.
+
+Testing for ARCH Effects The residual diagnostics suggests that ARIMA(2,
+1, 0) captures the main patterns in the data, with no significant
+remaining autocorrelation. However, these diagnostics do not determine
+whether the residual variance is constant over time. In order to
+investigate this, an ARCH-LM test will be conducted to check for
+conditional heteroskedasticity.
+
+```{r}
+library(FinTS)
+
+#Testing for ARCH effects in the residuals 
+ArchTest(residuals(model1), lag = 5)
+```
+
+The output of this test produces a p value of 0.002712, which is below
+the 0.05 significance level. Therefore, the null hypothesis of no ARCH
+effects is rejected. This provides evidence of conditional
+heteroskedasticity in the residuals, meaning that the variability of the
+errors may depend on their previous error values. Although the ARIMA(2,
+1, 0) model accounts for the autocorrelation in the series, some
+patterns in the residual variance may remain unexplained.
+
+Exploring ARIMA-GARCH Model - Since the ARCH-LM test identified
+signifiicant ARCH effects in the ARIMA(2, 1, 0) residuals, an additional
+model incorporating GARCH should be explored with the purpose of
+investing whether modeling the changing variance of the errors can
+improve the forecasting performance.
+
+Fitting a GARCH(1, 1) model to the first-differenced training series.
+The mean equation includes two autoregressive terms, consistent with the
+original ARIMA(2, 1, 0) model, while the variance equation incorporates
+ARCH and GARCH terms to account for changing volatility
+
+```{r}
+#Loading packages
+library(rugarch)
+
+#Specifying an AR(2)-GARCH(1, 1) model
+garch_spec <- ugarchspec(
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(1, 1)
+  ),
+  mean.model = list(
+    armaOrder = c(2, 0),
+    include.mean = FALSE
+  ),
+  distribution.model = "norm"
+)
+
+#Fitting the model to the differenced training series
+garch_model <- ugarchfit(
+  spec = garch_spec,
+  data = as.numeric(diff_train)
+)
+
+#Displaying model results
+show(garch_model )
+  
+#Checking the GARCH(1, 1) parameter restrictions
+
+#Extracting estimated GARCH parameters
+garch_coefs <- coef(garch_model)
+
+omega <- unname(garch_coefs["omega"])
+alpha1 <- unname(garch_coefs["alpha1"])
+beta1 <- unname(garch_coefs["beta1"])
+
+#Checking the usual GARCH(1, 1) restrictions 
+garch_conditions <- c(
+  omega > 0,
+  alpha1 >= 0,
+  beta1 >= 0,
+  alpha1 + beta1 < 1
+)
+
+names(garch_conditions) <- c(
+  "omega > 0",
+  "alpha >= 0",
+  "beta1 >= 0",
+  "aplha1 + beta1 < 1"
+)
+
+print(garch_conditions)
+
+cat("All usual GARCH(1, 1) restrictions satisfied:",
+    all(garch_conditions), "\n")
+
+cat("alpha1 + beta1 =", alpha1 + beta1, "\n")
+```
+
+The ARIMA(2,1,0)-GARCH(1,1) model was fitted to address the ARCH effects
+identified in the residuals of the original ARIMA(2,1,0) model. The
+diagnostic results showed no significant remaining ARCH effects, as all
+p-values from the weighted ARCH LM tests were greater than 0.05. On top
+of this, the Ljung-Box tests indicated no significant autocorrelation in
+the standardized residuals.
+
+Regarding the estimated coefficients, the beta coefficient (0.9319) was
+statistically significant, suggesting that past conditional variance has
+a strong influence on current volatility. In contrast, the alpha
+coefficient (0.0493) was not statistically significant, indicating that
+the previous period's squared error did not have a significant
+individual effect on current volatility. Overall, these results suggest
+that the GARCH model successfully captured the conditional
+heteroskedasticity that was found in the original ARIMA model. However,
+the warning indicates that the training dataset contains fewer than 100
+observations, which may reduce the reliability of the GARCH parameter
+estimates. Therefore, the results should be interpreted carefully.
+
+- The results for the checks show that all four usual GARCH(1, 1)
+  parameter restrictions are satisfied. In particular a1 + B1 = 0.9812,
+  which is less than 1, indicating that the model satisfies the
+  stationarity restriction. Therefore, the estimated AR(2)-GARCH(1, 1)
+  model meets the required parameter conditions.
+
+Writing the Final Model Mathematically
+
+Original ARIMA(2, 1, 0) Model: $$
+\Delta X_t = -0.5233\,\Delta X_{t-1} - 0.4676\,\Delta X_{t-2} + \epsilon_t
+$$ Xt represents the Boston Marathon men's winning time in minutes at
+year t
+
+$$
+\Delta X_t = X_t - X_{t-1}
+$$ represents the change in winning time from the previous year
+
+(-0.5233) is the estimated AR(1) coefficient, representing the
+relationship between te current change in winning time and the change
+one year earlier.
+
+(-0.4676) is the estimated AR(2) coefficients, representing the
+relationship between the current change in winning time and the change 2
+years earlier
+
+$\epsilon_t$ represents the random error on innovation at time t, with
+mean 0 and a constant variance of 34.03795.
+
+ARIMA(2, 1, 0)-GARCH(1, 1) Model: -This model accounts for the changing
+variance identified in the original ARIMA residuals, a GARCH(1, 1) model
+is incorporated into the ARIMA model $$
+\Delta X_t = -0.535744\Delta X_{t-1}
+- 0.378502\Delta X_{t-2} + \epsilon_t
+$$ Estimated Conditional Variance Equation:
+
+$$
+\sigma_t^2 =
+0.000001
++ 0.049307\epsilon_{t-1}^2
++ 0.931859\sigma_{t-1}^2
+$$ Unlike the original ARIMA model that assumes a constant error
+variance, the GARCH model allows the conditional variance to change over
+time.
+
+$$
+\Delta X_t
+$$
+
+represents the change in winning time from the previous year
+
+-0.535744 and -0.378502 are the estimated AR(1) and AR(2) coefficients
+in the GARCH model's mean equation
+
+$\epsilon_t$ represents the random error at time t, sigma\^2t represents
+the conditional variance of the error at time t
+
+0.000001 is the estimated constant variance component 0.049307 is the
+ARCH coefficient (measuring the influence of the previous period's
+squared error on current volatility) 0.931859 is the GARCH coefficient
+(measuring the influence on the previous period's conditional variance
+on current volatility)
+
+Forecasting Using ARIMA(2, 1, 0) (next 25 years)
+
+```{r}
+forecast_model <- forecast(model1, h = length(test))
+
+#displaying forecasts
+print(forecast_model)
+
+#plotting forecasts
+plot(forecast_model,
+     main = "ARIMA(2, 1, 0) Forecasts of Boston Marathon Winning Times",
+     xlab = "Year",
+     ylab = "Winning Time (Minutes)")
+
+#Adding actual testing observations
+lines(test, col = "red", lwd = 2)
+
+legend("topright",
+       legend = c("Forecast", "Actual"),
+       col = c("blue", "red"),
+       lty = 1)
+#ARIMA model was fitted to the original winning times in minutes, 
+#the forecast() function automatically accounts for the first-order differencing specified in the ARIMA model and returns forecasts on the original table 
+```
+
+Interpreting forecast plot: The ARIMA(2, 1, 0) forecasts remain
+relatively stable around 128 minutes, while the actual winning times
+fluctuate around the predicted values. Although the model captures the
+general level of winning times, it does not capture every year-to-year
+fluctuation. On top of this, the prediction intervals widen as the
+forecast horizon increases, indicating greater uncertainty in
+longer-term forecasts. Because of the remaining ARCH effects, I will
+explore whether incorporating a GARCH model can better account for the
+changing variance and potentially lead to improved forecasting
+performance.
+
+Forecasting Using ARIMA-GARCH (next 25 years)
+
+```{r}
+#forecasting next 25 observations
+garch_forecast <- ugarchforecast(
+  garch_model,
+  n.ahead = length(test) #length is 25
+)
+
+#Extracting predicted changes in winning times - model forecasts changes in winning times rather than actual winning times since we are using 'diff_train' rather than 'train'
+garch_diff_predictions <- as.numeric(
+  fitted(garch_forecast) #extracts the predicted differences
+)
+
+#Converting predicted changes back into winning times
+#all the predicted changes are accumulated starting from the last value in the training set
+garch_predictions <- as.numeric(tail(train, 1)) + cumsum(garch_diff_predictions)
+
+#Converting predictions into a time series 
+garch_predictions_ts <- ts(
+  garch_predictions,
+  start = start(test),
+  frequency = frequency(test)
+  )
+
+#Displaying forecasts
+garch_predictions_ts
+
+#Plotting GARCH forecasts in blue
+plot(
+  garch_predictions_ts, 
+  type = "l",
+  col = "blue",
+  lwd = 2,
+  main = "ARIMA-GARCH Forecasts of Boston Marathon Winning Times",
+  xlab = "Year",
+  ylab = "Winning Time (Minutes)",
+  ylim = range(c(test, garch_predictions_ts))
+)
+
+#Adding actual testing observations in red
+lines(test, col = "red", lwd = 2)
+
+legend(
+  "topright",
+  legend = c("GARCH Forecast", "Actual"),
+  col = c("blue", "red"),
+  lwd = 2
+)
+```
+
+Interpreting the ARIMA-GARCH Forecast Plot: The ARIMA-GARCH forecasts
+remain relatively stable around 128.09 minutes after some initial
+fluctuations. The actual winning times, however, continue to fluctuate
+throughout the testing period (1995-2019). Although the model captures
+the general trend of the recent wining times, it does not capture the
+individual year-to-year fluctuations. The forecasts gradually converge
+toward a constant value as the forecast horizon increases. Overall, the
+ARIMA-GARCH model produces a similar forecasting pattern to the original
+ARIMA(2, 1, 0) model, suggesting that incorporating GARCH does not
+necessarily improve the predicted mean values.
+
+Comparing Forecasting Accuracy
+
+```{r}
+#Calculating forecast errors for both models
+arima_errors <- as.numeric(test) - as.numeric(forecast_model$mean)
+
+garch_errors <- as.numeric(test) - as.numeric(garch_predictions_ts)
+
+#functions to calculate accuracy measures
+calculate_accuracy <- function(errors, actual) {
+  c(
+    RMSE = sqrt(mean(errors^2)),
+    MAE = mean(abs(errors)),
+    MAPE = mean(abs(errors / actual)) * 100
+  )
+}
+
+#Creating comparison table
+comparison <- rbind(
+  ARIMA = calculate_accuracy(arima_errors, as.numeric(test)),
+  ARIMA_GARCH = calculate_accuracy(garch_errors, as.numeric(test))
+)
+
+#display table
+print(round(comparison, 4))
+```
+
+From the table above, it is evident that both models performed very
+similarly on the testing set. ARIMA-GARCH achieved a slightly lower RMSE
+compared to the ARIMA model (3.0107 vs. 3.0121), while ARIMA has
+slightly lower MAE (2.2962 vs 2.3013) and MAPE (1.755% vs 1.759%).
+
+Overall, this shows that ARIMA(2, 1, 0) adequately models the mean
+behavior and autocorrelation of the winning times. GARCH helps account
+for changing error variance, but does not substantially improve the
+accuracy of the winning-time forecasts. Therefore, ARIMA(2, 1, 0) may be
+a better option to remain the preferred forecasting model due to its
+simpler structure.
+
+# Acknowledgments
+
+The data comes from the Boston Athletic Association records, accessed
+via Rdatasets. I thank Tianxin Shi for helpful discussions and Dr. Raya
+Feldman for their instruction.
+
+#References
+
+- Shumway, R.H., & Stoffer, D.S Time Series Analysis and Its
+  Application: With R Examples. Springer
+- Hyndman, R. J., & Khandakar, Y. (2008). Automatic time series
+  forecasting: The forecast package for R. Journal of Statistical
+  Software, 27(3), 1-22.
+- Hyndman, R. J., et al. forecast: Forecasting functions for time series
+  and linear models. R package.
+- Trapletti, A., & Hornik, K. tseries: Time series analysis and
+  computational finance. R package.
+- R Core Team. R: A language and environment for statistical computing.
+  R Foundation for Statistical Computing, Vienna, Austria.
+  <https://www.R-project.org/>
+- Boston Athletic Association. Boston Marathon historical results
+  [<https://www.baa.org/races/boston-marathon/results/>]
+
+\newpage
+
+# Appendix: R Code
+
+```{r appendix, ref.label=setdiff(knitr::all_labels(), "setup"), echo=TRUE, eval=FALSE}
+```
