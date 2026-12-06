@@ -1,0 +1,284 @@
+---
+title: "ETL_Pipeline_Example"
+author: "Lir Doron"
+date: "2026-12-06"
+output: html_document
+---
+Packages and Database setup
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(DBI)
+library(RSQLite)
+library(dplyr)
+library(tidyr)
+
+#Create an in-memory SQLite Database
+con <- dbConnect(SQLite(), ":memory:")
+
+#Enforcing foreign key constraints
+dbExecute(con, "PRAGMA foreign_keys = ON;")
+```
+
+A production ETL pipeline uses different tables for different purposes
+```{r}
+#production table: stores clean, validated customer data
+dbExecute(con, "
+          CREATE TABLE DIM_CUSTOMER_PROD (
+          CustomerID INTEGER PRIMARY KEY,
+          CleanName TEXT NOT NULL,
+          Email TEXT NOT NULL,
+          SignupDate TEXT NOT NULL,
+          Segment TEXT NOT NULL,
+          IngestedAt TEXT NOT NULL
+          );
+          ")
+
+#Quarantine table: stores rejected records
+dbExecute(con, " 
+          CREATE TABLE QUARANTINE_CUSTOMER (
+          RawID TEXT,
+          RawName TEXT,
+          RawEmail TEXT,
+          RawDate TEXT,
+          RawSegment TEXT,
+          RejectReason TEXT NOT NULL,
+          FailedAt TEXT NOT NULL
+          );")
+
+
+#Audit table: Tracks each pipeline execution:
+dbExecute(con, "
+          CREATE TABLE PIPELINE_AUDIT_LOG ( 
+          BatchID INTEGER PRIMARY KEY AUTOINCREMENT,
+          PipelineName TEXT NOT NULL,
+          RowsReceived INTEGER NOT NULL,
+          RowsCleaned INTEGER NOT NULL,
+          RowsRejected INTEGER NOT NULL,
+          Status TEXT NOT NULL,
+          ExecutedAt TEXT NOT NULL
+          );")
+
+#Staging table: temporarily holds raw data
+dbExecute(con, "
+          CREATE TABLE STG_CUSTOMER_RAW (
+          RawID TEXT,
+          RawName TEXT,
+          RawEmail TEXT,
+          RawDate TEXT,
+          RawSegment TEXT
+          );")
+#Staging tables store everything as TEXT since external data may have inconsistent formats or invalid values
+
+```
+
+
+Extracting and Ingesting Raw Data 
+```{r}
+#Dirty external data
+dirty_feed <- data.frame(
+  RawID = c("101", "102", "103", "INVALID_ID"),
+  RawName = c(" alice ZHANG ", "Bob Smith", "chEn WEI", "Frank Moore"),
+  RawEmail = c("ALICE@EXAMPLE.COM", "bob@work.org",
+               "bad_email", "frank@work.com"),
+  RawDate = c("2024-01-15", "02/20/2024",
+              "2024-03-05", "2024-07-01"),
+  RawSegment = c("consumer", "SMALL BIZ",
+                 "Consumer", "Consumer")
+)
+
+#Load raw data into staging table
+dbWriteTable(con, "STG_CUSTOMER_RAW",
+             dirty_feed, append = TRUE)
+
+#Extracting data from staging
+raw_data <- dbGetQuery(con,
+                       "SELECT * FROM STG_CUSTOMER_RAW;")
+
+print(raw_data)
+```
+
+Cleaning/Standardizing data: 
+```{r}
+cleaned_data <- raw_data |>
+  mutate(
+    CleanID = trimws(RawID),
+    CleanName = tools::toTitleCase(tolower(trimws(RawName))),
+    CleanEmail = tolower(trimws(RawEmail)),
+    #creating CleanSegment from RawSegment
+    CleanSegment = tolower(trimws(RawSegment)),
+
+    #Then standardize category names
+    CleanSegment = case_when(
+      CleanSegment %in% c("consumer", "cons") ~ "Consumer",
+      CleanSegment %in% c("small biz", "smb") ~ "Small Business",
+      CleanSegment %in% c("corp", "corporate") ~ "Corporate",
+      TRUE ~ "INVALID"
+    ),
+
+    #Converting different date formats into Date values
+    ParsedDate = coalesce(
+      as.Date(RawDate, "%Y-%m-%d"),
+      as.Date(RawDate, "%m/%d/%Y")
+    ),
+
+    #Storing dates in one standard format
+    CleanDate = format(ParsedDate, "%Y-%m-%d")
+  )
+```
+
+Validating Data and Quarantining Rejected Records
+```{r}
+validated <- cleaned_data %>% 
+  mutate(
+    Valid_ID = !is.na(as.integer(CleanID)) &
+      as.integer(CleanID) > 0,
+    Valid_Name = !is.na(CleanName) & CleanName != "",
+    Valid_Email = grepl(
+      "^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$",
+      CleanEmail
+    ),
+    Valid_Date = !is.na(ParsedDate),
+    Valid_Segment = CleanSegment != "INVALID",
+    
+    #Determine Why a Record Failed 
+    RejectReason = case_when(
+      !Valid_ID ~ "Invalid CustomerID",
+      !Valid_Name ~ "Missing name",
+      !Valid_Email ~ "Invalid email",
+      !Valid_Date ~ "Invalid date",
+      !Valid_Segment ~ "Invalid Segment",
+      TRUE ~ "PASSED"
+    )
+  )
+```
+
+
+Splitting the records
+Validated contains all the records after we have cleaned them and checks whether they are valid or invalid- now we separate those records into RejectedReason == "PASSED" and != "PASSED" 
+```{r}
+#keeping valid records and removing duplicate IDs
+clean_candidates <- validated %>% 
+  filter(RejectReason == "PASSED") %>% 
+  distinct(CleanID, .keep_all = TRUE)
+
+#Keep rejected records separately
+quarantine_records <- validated %>% 
+  filter(RejectReason != "PASSED")
+```
+
+```{r}
+#Creating a timestamp
+current_time <- format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+```
+
+Beginning a transaction
+```{r}
+dbBegin(con)
+
+#Loading Rejected Records into Quarantine 
+quarantine_payload <- quarantine_records %>% 
+  transmute( #telling transmute which columns to keep
+    RawID, RawName, RawEmail, RawDate, RawSegment, 
+    RejectReason,
+    FailedAt = current_time 
+  )
+
+#Loading Valid Records into Production- preserves the original values and explains why each record was rejected
+
+dbWriteTable(con, "QUARANTINE_CUSTOMER",
+             quarantine_payload, append = TRUE)
+
+#loading valid records into production
+clean_payload <- clean_candidates %>% 
+  transmute(
+    CustomerID = as.integer(CleanID),
+    CleanName, 
+    Email = CleanEmail,
+    SignupDate = CleanDate,
+    Segment = CleanSegment,
+    IngestedAt = current_time
+  )
+
+#Inserting new records or updating existing records
+#writes the valid records into a temporary staging table called STG_CLEAN_TEMP
+dbWriteTable(con, "STG_CLEAN_TEMP",
+             clean_payload, overwrite = TRUE)
+
+dbExecute(con, "
+          INSERT INTO DIM_CUSTOMER_PROD
+          SELECT * FROM STG_CLEAN_TEMP
+          WHERE true --helps SQLite distinguish the SELECT from the ON CONFLICT clause
+          ON CONFLICT(CustomerID) DO UPDATE SET --if a customer with the same CustomerID already exists in prod table, update the existing customer's info 
+          --Replace the existing info with this new info 
+          CleanName = excluded.CleanName,
+          Email = excluded.Email,
+          SignupDate = excluded.SignupDate,
+          Segment = excluded.Segment,
+          IngestedAt = excluded.IngestedAt;
+          ")
+
+dbExecute(con, "DROP TABLE STG_CLEAN_TEMP;")  #once records are loaded into prod, we no longer need the staging table 
+```
+
+Clearing Staging and Recording the Audit Log(Into PIPELINE_AUDIT_LOG)
+```{r}
+#Clearing raw staging after processing
+dbExecute(con, "DELETE FROM STG_CUSTOMER_RAW;")
+
+#Record pipeline execution
+audit_entry <- data.frame(
+  PipelineName = "Customer_Ingest_Daily",
+  RowsReceived = nrow(raw_data),
+  RowsCleaned = nrow(clean_candidates),
+  RowsRejected = nrow(quarantine_records),
+  Status = "SUCCESS",
+  ExecutedAt = current_time
+)
+
+dbWriteTable(con, "PIPELINE_AUDIT_LOG",
+             audit_entry, append = TRUE)
+
+#Commiting or rolling back
+#if everything succeeds
+dbCommit(con)
+
+#if an error occurs
+#dbRollback(con)
+```
+
+Auditing and Verifying the Resuts:
+```{r}
+#Viewing production Records
+dbGetQuery(con, 
+           "SELECT * FROM DIM_CUSTOMER_PROD;")
+
+#Viewing rejected Records
+dbGetQuery(con,
+           "SELECT * FROM QUARANTINE_CUSTOMER;")
+
+#Viewing piepline execution history
+dbGetQuery(con,
+           "SELECT * FROM PIPELINE_AUDIT_LOG;")
+
+#disonnecting
+dbDisconnect(con)
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
